@@ -1,0 +1,6 @@
+schema = 1
+id = "glossary"
+name = "Glossary"
+version = "0.1.0"
+description = "Marks your glossary terms in omp replies and shows the hovered term's definition in the widget bar."
+window = "window.luau"
