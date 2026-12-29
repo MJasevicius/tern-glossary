@@ -9,8 +9,14 @@ type PaneState = {
 	count: number,
 }
 
-local PATH = store.path(tern.getenv("HOME") or "")
+local HOME = tern.getenv("HOME") or ""
+local PATH = store.path(HOME)
+local DIR = string.match(PATH, "^(.*)/[^/]*$") :: string
+local INBOX = DIR .. "/inbox"
 local WIDGET_ID = "glossary/term"
+local CONTEXT_MAX = 6000
+local PROPOSAL_MAX_BYTES = 65536
+local MAX_FIXES = 2
 local MAX_FILE_BYTES = 1048576
 local TICK_BUDGET_S = 0.015
 local RECENT_COLS = 3
@@ -27,6 +33,12 @@ local seq = 0
 local jobs: { [number]: { force: boolean, todo: { string }? } } = {}
 local running = false
 local card_pane: number? = nil
+
+type Define = { path: string, sha: string?, fixes: number }
+
+local function trim(s: string): string
+	return string.match(s, "^%s*(.-)%s*$") or ""
+end
 
 local function utf8_cut(text: string, max: number): number
 	local cut = math.min(max, #text)
@@ -313,7 +325,7 @@ end
 
 local function save(cx: any): boolean
 	local ok, err = pcall(function()
-		tern.fs.mkdir(string.match(PATH, "^(.*)/[^/]*$") :: string)
+		tern.fs.mkdir(DIR)
 		tern.fs.write(PATH, store.encode(glossary))
 	end)
 	if not ok then
@@ -327,7 +339,8 @@ local function entry_card(entry: store.Entry): { any }
 	local rows: { any } = {}
 	local tags = if entry.tags and #entry.tags > 0 then table.concat(entry.tags, ", ") else nil
 	table.insert(rows, { heading = true, text = short(entry.term, CARD_TEXT_MAX), label = tags })
-	for _, line in chunks(entry.definition, CARD_TEXT_MAX) do
+	table.insert(rows, { text = store.footer(entry) })
+	for _, line in chunks(store.plain(entry.definition), CARD_TEXT_MAX) do
 		table.insert(rows, { text = line })
 	end
 	if entry.aliases and #entry.aliases > 0 then
@@ -359,7 +372,7 @@ local function found_card(pane: number?): ({ any }, number)
 			break
 		end
 		local e = glossary.terms[entry]
-		table.insert(rows, { label = short(e.term, 60), text = short(e.definition, CARD_TEXT_MAX) })
+		table.insert(rows, { label = short(e.term, 60), text = store.footer(e) })
 	end
 	if #entries == 0 then
 		table.insert(rows, { text = "Hover an underlined term in an omp reply." })
@@ -368,7 +381,7 @@ local function found_card(pane: number?): ({ any }, number)
 end
 
 local function card_markdown(e: store.Entry): string
-	local lines = { "# " .. e.term, "", e.definition }
+	local lines = { "# " .. e.term, "", "*" .. store.footer(e) .. "*", "", e.definition }
 	if e.aliases and #e.aliases > 0 then
 		table.insert(lines, "")
 		table.insert(lines, "**Also:** " .. table.concat(e.aliases, ", "))
@@ -432,7 +445,7 @@ tern.chrome.widget("term", {
 		local entry = if hovered then glossary.terms[hovered] else nil
 		if entry then
 			return {
-				text = short(entry.term, 40) .. " — " .. short(entry.definition, 90),
+				text = short(entry.term, 30) .. " — " .. store.footer(entry),
 				tone = "accent",
 				command = "plugin.glossary.explain",
 				card = entry_card(entry),
@@ -448,52 +461,279 @@ tern.chrome.widget("term", {
 	end,
 })
 
-local function ask_definition(cx: any, term: string)
-	local existing = store.find(glossary, term)
-	local value = if existing then glossary.terms[existing].definition else ""
-	cx:prompt({ value = value, placeholder = "Definition of " .. term, icon = "mark", action = "save" })
-		:next(function(definition, _err, next_cx)
-			if not next_cx or not definition then
+local function save_entry(cx: any, entry: store.Entry): boolean
+	load(cx)
+	if last_error then
+		cx:toast("error", "Not saved: fix the glossary file first", last_error)
+		return false
+	end
+	local result = store.put(glossary, entry)
+	if not save(cx) then
+		return false
+	end
+	cx:toast("success", (if result == "added" then "Added " else "Updated ") .. entry.term, store.footer(entry))
+	refresh(cx, nil)
+	return true
+end
+
+local function ask_long(cx: any, term: string, short_text: string, old: store.Entry?)
+	cx:prompt({
+		value = if old then old.definition else "",
+		placeholder = "Longer description of " .. term .. " (empty: same as the short line)",
+		icon = "mark",
+		action = "save",
+	}):next(function(long, _err, next_cx)
+		if not next_cx or not long then
+			return
+		end
+		local text = trim(long)
+		save_entry(next_cx, { term = term, short = short_text, definition = if text == "" then short_text else text })
+	end)
+end
+
+local function ask_short(cx: any, term: string, value: string)
+	local index = store.find(glossary, term)
+	local old = if index then glossary.terms[index] else nil
+	cx:prompt({
+		value = value,
+		placeholder = ("Short line for the footer, at most %d characters"):format(store.SHORT_MAX),
+		icon = "mark",
+		action = "next",
+	}):next(function(short_text, _err, next_cx)
+		if not next_cx or not short_text then
+			return
+		end
+		local text = trim(short_text)
+		local err = store.check_short(text)
+		if err then
+			next_cx:toast("warning", "Shorten the line", err)
+			ask_short(next_cx, term, text)
+			return
+		end
+		ask_long(next_cx, term, text, old)
+	end)
+end
+
+local function selected_term(sel: any): string?
+	local text = if sel then trim(sel.text) else ""
+	if text == "" or #text > 80 or string.find(text, "\n", 1, true) then
+		return nil
+	end
+	return text
+end
+
+local function ask_term(cx: any, seed: string, next_step: (any, string) -> ())
+	cx:prompt({ value = seed, placeholder = "Term or acronym", icon = "mark", action = "next" })
+		:next(function(term, _err, next_cx)
+			if not next_cx or not term then
 				return
 			end
-			local text = string.match(definition, "^%s*(.-)%s*$") or ""
-			if text == "" then
-				next_cx:toast("warning", "Not saved", "The definition is empty.")
-				return
-			end
-			load(next_cx)
-			if last_error then
-				next_cx:toast("error", "Not saved: fix the glossary file first", last_error)
-				return
-			end
-			local result = store.upsert(glossary, term, text)
-			if save(next_cx) then
-				next_cx:toast("success", (if result == "added" then "Added " else "Updated ") .. term)
-				refresh(next_cx, nil)
+			local clean = trim(term)
+			if clean ~= "" then
+				next_step(next_cx, clean)
 			end
 		end)
 end
 
 tern.command({
 	id = "add",
-	title = "Glossary: Add or update term…",
+	title = "Glossary: Add or update term by hand…",
 	description = "Starts from the selected text when there is one",
 	icon = "mark",
-	keys = { "cmd+alt+g" },
 	run = function(cx)
-		local selection = cx.session:selection(nil, { max_chars = 200 })
-		local text = if selection then string.match(selection.text, "^%s*(.-)%s*$") else nil
-		local seed = if text and #text <= 80 and not string.find(text, "\n", 1, true) then text else ""
-		cx:prompt({ value = seed, placeholder = "Term or acronym", icon = "mark", action = "next" })
-			:next(function(term, _err, next_cx)
-				if not next_cx or not term then
-					return
-				end
-				local clean = string.match(term, "^%s*(.-)%s*$") or ""
-				if clean ~= "" then
-					ask_definition(next_cx, clean)
-				end
-			end)
+		load(cx)
+		ask_term(cx, selected_term(cx.session:selection(nil, { max_chars = 200 })) or "", function(next_cx, term)
+			local index = store.find(glossary, term)
+			ask_short(next_cx, term, if index then store.footer(glossary.terms[index]) else "")
+		end)
+	end,
+})
+
+local function defines(): { [string]: Define }
+	return tern.kv.get("defines") or {}
+end
+
+local function set_define(pane: number, job: Define?)
+	local all = defines()
+	all[tostring(pane)] = job
+	tern.kv.set("defines", all)
+end
+
+local function selection_context(cx: any, sel: any): string?
+	local range = if sel and sel.source then sel.source.ranges[1] else nil
+	if not range then
+		return nil
+	end
+	local tree = cx.session:surface(sel.pane, { root = range.message or range.node, nodes = 2000 })
+	local mds = {}
+	if type(tree) == "table" and tree.main then
+		reply_mds(tree.main, mds)
+	end
+	local at = 0
+	for i, md in mds do
+		if md.id == range.node then
+			at = i
+		end
+	end
+	if at == 0 then
+		return short(range.text, CONTEXT_MAX)
+	end
+	local lo, hi, size = at, at, #mds[at].text
+	while true do
+		local grew = false
+		if hi < #mds and size + #mds[hi + 1].text <= CONTEXT_MAX then
+			hi += 1
+			size += #mds[hi].text
+			grew = true
+		end
+		if lo > 1 and size + #mds[lo - 1].text <= CONTEXT_MAX then
+			lo -= 1
+			size += #mds[lo].text
+			grew = true
+		end
+		if not grew then
+			break
+		end
+	end
+	local parts = {}
+	for i = lo, hi do
+		table.insert(parts, mds[i].text)
+	end
+	local joined = table.concat(parts, "\n\n")
+	return string.sub(joined, 1, utf8_cut(joined, CONTEXT_MAX))
+end
+
+local function define_prompt(term: string, context: string?, cwd: string, path: string, old: store.Entry?): string
+	local lines = {
+		"Help me add a term to my personal glossary (the Tern glossary plugin).",
+		"",
+		"Term: " .. term,
+	}
+	if old then
+		table.insert(lines, "")
+		table.insert(lines, "It is already in the glossary. Improve this entry rather than starting over:")
+		table.insert(lines, "```json")
+		table.insert(lines, store.encode_entry(old))
+		table.insert(lines, "```")
+	end
+	if context then
+		table.insert(lines, "")
+		table.insert(lines, "Where I saw it, in an omp reply about " .. cwd .. ":")
+		table.insert(lines, "<excerpt>")
+		table.insert(lines, context)
+		table.insert(lines, "</excerpt>")
+	end
+	for _, line in {
+		"",
+		"Work out what the term means here. Look at the code or docs in this directory when that helps. Keep it brief: no long investigation.",
+		"Define the term in general, the way it is used in this work. The excerpt only shows where I met it: do not describe that one case.",
+		"",
+		"Then write this JSON object to " .. path .. " (create the folder if needed):",
+		"```json",
+		"{",
+		'  "term": "the usual spelling, singular",',
+		'  "aliases": ["other spellings or the expanded form"],',
+		('  "short": "one plain line, at most %d characters, no Markdown, not repeating the term",'):format(store.SHORT_MAX),
+		'  "definition": "Markdown, 2 to 5 short sentences: what it is, where it shows up here, an example if it helps",',
+		'  "tags": ["a topic or two"],',
+		'  "links": ["URLs or file paths worth opening"]',
+		"}",
+		"```",
+		"Leave out aliases, tags or links you have nothing for.",
+		"",
+		"When your turn ends, the plugin saves that file into the glossary. Then show me the short line and the definition.",
+		"If I ask for changes, write the whole file again.",
+	} do
+		table.insert(lines, line)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function start_define(cx: any, term: string, sel: any)
+	load(cx)
+	local source = if sel then sel.pane else cx.session:focused()
+	local info = if source then cx.session:pane(source) else nil
+	local cwd = if info and info.cwd then info.cwd else HOME
+	local index = store.find(glossary, term)
+	seq += 1
+	local path = ("%s/%d-%d.json"):format(INBOX, os.time(), seq)
+	local prompt = define_prompt(term, selection_context(cx, sel), cwd, path,
+		if index then glossary.terms[index] else nil)
+	local ok, pane = pcall(function()
+		return cx.agents:start({ prompt = prompt, cwd = cwd, how = "tab" })
+	end)
+	if not ok then
+		cx:toast("error", "Can't start the agent", tostring(pane))
+		return
+	end
+	set_define(pane, { path = path, fixes = 0 })
+end
+
+local function import_define(cx: any, pane: number, alive: boolean)
+	local job = defines()[tostring(pane)]
+	if not job or not tern.fs.exists(job.path) then
+		return
+	end
+	local ok, text = pcall(tern.fs.read, job.path, PROPOSAL_MAX_BYTES)
+	if not ok then
+		cx:toast("error", "Can't read the agent's glossary entry", tostring(text))
+		return
+	end
+	local review = store.review_proposal(text, job.sha, job.fixes, alive, MAX_FIXES)
+	if review.kind == "same" then
+		return
+	end
+	if review.kind == "ask" then
+		job.fixes += 1
+		job.sha = review.sha
+		set_define(pane, job)
+		cx.agents:ask(pane, ("The glossary plugin could not save %s: %s. Fix it and write the whole file again.")
+			:format(job.path, review.err :: string))
+		return
+	end
+	if review.kind == "fail" then
+		job.sha = review.sha
+		set_define(pane, job)
+		cx:toast("error", "The agent's glossary entry was not saved", review.err)
+		return
+	end
+	if save_entry(cx, review.entry :: store.Entry) then
+		job.sha = review.sha
+		job.fixes = 0
+		set_define(pane, job)
+	end
+end
+
+local function finish_define(cx: any, pane: number)
+	local job = defines()[tostring(pane)]
+	if not job then
+		return
+	end
+	import_define(cx, pane, false)
+	pcall(tern.fs.remove, job.path)
+	set_define(pane, nil)
+end
+
+tern.command({
+	id = "define",
+	title = "Glossary: Define selected term with omp",
+	description = "Opens omp in a new tab to write the short line and the description from the reply around it",
+	icon = "sparkle",
+	keys = { "ctrl+alt+cmd+g" },
+	run = function(cx)
+		local sel = cx.session:selection(nil, { max_chars = 400 })
+		local term = selected_term(sel)
+		if term then
+			local ok, err = xpcall(start_define, debug.traceback, cx, term, sel)
+			if not ok then
+				tern.log.error("glossary define failed", err)
+				cx:toast("error", "Glossary: define failed", tostring(err))
+			end
+			return
+		end
+		ask_term(cx, "", function(next_cx, typed)
+			start_define(next_cx, typed, sel)
+		end)
 	end,
 })
 
@@ -521,7 +761,7 @@ tern.command({
 		end
 		local items = {}
 		for i, e in glossary.terms do
-			table.insert(items, { label = e.term, detail = short(e.definition, 120), index = i })
+			table.insert(items, { label = e.term, detail = store.footer(e), index = i })
 		end
 		table.sort(items, function(a, b)
 			return string.lower(a.label) < string.lower(b.label)
@@ -606,6 +846,16 @@ end)
 tern.on("window_start", function(cx)
 	load(cx)
 	scan_all(cx, false)
+	local alive = {}
+	for _, agent in cx.agents:list() do
+		alive[tostring(agent.pane)] = true
+	end
+	for key in defines() do
+		local pane = tonumber(key)
+		if pane and not alive[key] then
+			finish_define(cx, pane)
+		end
+	end
 	if not tern.kv.get("widget_hint_shown") then
 		tern.kv.set("widget_hint_shown", true)
 		cx:toast("info", "Glossary is ready", "Add its widget: palette › Glossary: Add widget to the widget bar")
@@ -614,7 +864,10 @@ end)
 
 tern.on("agent_finished", function(ev, cx)
 	if ev.result == "done" or ev.result == "failed" then
+		import_define(cx, ev.pane, true)
 		refresh(cx, ev.pane)
+	else
+		finish_define(cx, ev.pane)
 	end
 end)
 
@@ -631,7 +884,8 @@ tern.on("focus", function(ev, cx)
 	tern.chrome.refresh()
 end)
 
-tern.on("pane_closed", function(ev, _cx)
+tern.on("pane_closed", function(ev, cx)
+	finish_define(cx, ev.pane)
 	panes[ev.pane] = nil
 	jobs[ev.pane] = nil
 	if ev.pane == card_pane then
